@@ -15,7 +15,15 @@ from itertools import combinations
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from solve_diagnostics import extract_solve_diagnostics
+from solve_diagnostics import (GRADIENT_TOL, extract_solve_diagnostics, second_order_fields,
+                               second_order_ok)
+
+# Conlon-Gortmaker (2020) best practices: SQUAREM share inversion at a 1e-12 tolerance, and a
+# separate results root so these runs never mix with the earlier (bundled-IV, 1e-14,
+# lowest-objective-best) results under results/.
+ITERATION_ATOL = 1e-12
+RESULTS_DIRNAME = 'results_best_practices'
+
 
 pyblp.options.digits = 2
 pyblp.options.verbose = False
@@ -35,6 +43,10 @@ class StartResult(NamedTuple):
 
 def load_data() -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load Nevo (2000a) product and agent data."""
+    # Instruments: Nevo's ORIGINAL price instruments are kept on purpose. Every market has the
+    # same 24 products and X1 absorbs product fixed effects, so differentiation (local /
+    # quadratic) instruments built from product characteristics would be constant per product
+    # and fully absorbed by the FE -- they cannot identify anything here.
     product_data = pd.read_csv(pyblp.data.NEVO_PRODUCTS_LOCATION)
     agent_data = pd.read_csv(pyblp.data.NEVO_AGENTS_LOCATION)
     return product_data, agent_data
@@ -196,7 +208,8 @@ def solve_spec(
 ) -> pyblp.ProblemResults:
     """Solve a pyblp.Problem with BFGS and the given initial parameters."""
     optimization = pyblp.Optimization('bfgs', {'gtol': gtol})
-    kwargs = dict(optimization=optimization, method=method)
+    iteration = pyblp.Iteration('squarem', {'atol': ITERATION_ATOL})
+    kwargs = dict(optimization=optimization, iteration=iteration, method=method)
     if pi_init is not None:
         return problem.solve(sigma_init, pi_init, **kwargs)
     return problem.solve(sigma_init, **kwargs)
@@ -294,6 +307,31 @@ def run_multistart(
 # 7. Optimal instruments
 # ─────────────────────────────────────────────────────────────────────────────
 
+def is_usable_start(sr: StartResult) -> tuple[bool, str]:
+    """Pre-screen a first-stage start before applying optimal instruments.
+
+    Returns (ok, reason). A start is rejected unless it is a VERIFIED local minimum
+    (converged, projected gradient <= GRADIENT_TOL, positive-definite reduced Hessian --
+    the Conlon-Gortmaker second-order check) with a finite objective and parameters:
+    optimal instruments evaluated at a saddle point are built at the wrong theta.
+    """
+    res = sr.result
+    if not res.converged:
+        return False, "did not converge"
+    if not np.isfinite(float(res.objective)):
+        return False, "non-finite objective"
+    for name, arr in (('sigma', res.sigma), ('pi', res.pi),
+                      ('beta', res.beta), ('gamma', res.gamma)):
+        if arr is not None and not np.all(np.isfinite(np.asarray(arr, dtype=float))):
+            return False, f"non-finite {name}"
+    so = second_order_fields(res)
+    if not so["valid_second_order"]:
+        return False, (f"not a verified minimum (grad={so['projected_gradient_norm']}, "
+                       f"min_eig={so['hessian_min_eig']}; need grad <= {GRADIENT_TOL:g} "
+                       f"and a PD Hessian)")
+    return True, "ok"
+
+
 def apply_optimal_instruments(
     sr: StartResult,
     gtol: float = 1e-5,
@@ -357,7 +395,9 @@ def compare_multistart_results(
                 'seed':       sr.seed,
                 'price_coef': float(sr.result.beta[0]),
                 'objective':  float(sr.result.objective),
-                'best':       (i == 0),
+                'best':       False,   # set below: lowest-objective VERIFIED minimum
+                'iteration_atol': ITERATION_ATOL,
+                **second_order_fields(sr.result),
             }
             sigma_labels = sr.result.sigma_labels
             pi_labels    = sr.result.pi_labels
@@ -374,7 +414,16 @@ def compare_multistart_results(
                     for c, clbl in enumerate(pi_labels):
                         row[f'est_pi[{rlbl},{clbl}]'] = float(sr.result.pi[r, c])
             rows.append(row)
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        # best = lowest-objective row that passes the second-order check, per spec (no
+        # fallback: a spec with no verified minimum has no best row).
+        for _spec, idx in df.groupby('spec').groups.items():
+            pool = df.loc[idx]
+            pool = pool[pool['valid_second_order'].astype(bool)]
+            if not pool.empty:
+                df.loc[pool['objective'].idxmin(), 'best'] = True
+    return df
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -596,8 +645,13 @@ def _dedupe_multistart(df: pd.DataFrame, *, by: Optional[list], reflag_best: boo
     else:
         df = df.drop_duplicates(subset=by, keep='first')
     if reflag_best and 'best' in df.columns and 'spec' in df.columns:
+        # Rebuild best from VERIFIED minima only (valid_second_order); none if a spec has none.
         df['best'] = False
-        df.loc[df.groupby('spec')['__obj'].idxmin(), 'best'] = True
+        if 'valid_second_order' in df.columns:
+            ok = df['valid_second_order'].astype(str).str.lower() == 'true'
+            pool = df[ok & df['__obj'].notna()]
+            if not pool.empty:
+                df.loc[pool.groupby('spec')['__obj'].idxmin(), 'best'] = True
     return df.drop(columns='__obj')
 
 
@@ -657,8 +711,8 @@ def main(
         demo_combos = _prompt_combos(_DEMO_OPTIONS, 'demo')
 
     _OAK_ROOT    = Path('/oak/stanford/groups/polinsky/blp_nevo')
-    _LOCAL_ROOT  = Path(__file__).parent / 'results'
-    _RESULTS_ROOT = _OAK_ROOT / 'results' if _OAK_ROOT.exists() else _LOCAL_ROOT
+    _LOCAL_ROOT  = Path(__file__).parent / RESULTS_DIRNAME
+    _RESULTS_ROOT = _OAK_ROOT / RESULTS_DIRNAME if _OAK_ROOT.exists() else _LOCAL_ROOT
     # Write where the accumulated data already lives so top-up runs append to it
     # (canonical csv/ subdir read by count_seeds_per_spec.py / analyze_results.py /
     # plot_results.py, with a fallback to the legacy flat dir).
@@ -684,11 +738,9 @@ def main(
                 out[spec_label] = set(grp['seed'].astype(int))
         return out
 
-    # Count against converged seeds (OPT_ALL_CSV / multistart_all.csv): a start
-    # that solves in stage 1 but fails the optimal-instruments re-solve never
-    # reaches multistart_all.csv, so counting raw stage-1 seeds would mark a spec
-    # "done" while it is still short of the target there.
-    converged_seeds_per_spec = _seeds_by_spec(OPT_ALL_CSV)
+    # Progress counts seeds ATTEMPTED in stage 1 (raw + failed), not seeds that reached the
+    # optimal-IV CSV: with the second-order prefilter few starts reach stage 2, and counting
+    # only those would re-run target_seeds starts on every resubmission.
     # Attempted seeds (RAW_ALL_CSV) and failed seeds (DIAG_CSV, for starts that
     # raised before reaching the raw CSV) are unioned in only to pick a
     # collision-free base_seed, never to count progress toward the target.
@@ -701,7 +753,8 @@ def main(
         for demos in demo_combos:
             label = f"x2={x2} | demos={demos}"
 
-            existing_seeds = converged_seeds_per_spec.get(label, set())
+            existing_seeds = (attempted_seeds_per_spec.get(label, set())
+                              | failed_seeds_per_spec.get(label, set()))
             n_existing     = len(existing_seeds)
             used_seeds     = (existing_seeds
                               | attempted_seeds_per_spec.get(label, set())
@@ -745,6 +798,12 @@ def main(
                 print(f"\nApplying optimal instruments: {label} ({len(starts)} start(s))")
                 opt_starts = []
                 for sr in starts:
+                    ok, reason = is_usable_start(sr)            # verified minima only
+                    if not ok:
+                        print(f"  Skipping seed {sr.seed}: {reason} (pre-filter).")
+                        _record_diag(diag_rows, sr.result, stage="stage2_prefilter",
+                                     seed=sr.seed, label=label, note=reason, always=True)
+                        continue
                     try:
                         opt_sr = apply_optimal_instruments(sr)
                         opt_starts.append(opt_sr)
@@ -757,6 +816,17 @@ def main(
                                      seed=sr.seed, label=label, always=True)
 
                 _flush_diag(diag_rows, DIAG_CSV, label)
+
+                # Convergence counts for this spec (stage 1 = multistart, stage 2 = optimal IV).
+                _s1_conv = sum(1 for sr in starts if sr.result.converged)
+                _s1_ok = sum(1 for sr in starts if second_order_fields(sr.result)["valid_second_order"])
+                _s2_conv = sum(1 for sr in opt_starts if sr.result.converged)
+                _s2_ok = sum(1 for sr in opt_starts if second_order_fields(sr.result)["valid_second_order"])
+                print(f"\n[counts] {label}\n"
+                      f"  stage 1: {n_to_run} run(s): converged {_s1_conv}, not converged "
+                      f"{len(starts) - _s1_conv}, errored {len(stage1_failures)}, valid {_s1_ok}\n"
+                      f"  optimal IV: {len(opt_starts)} re-solve(s): converged {_s2_conv}, not "
+                      f"converged {len(opt_starts) - _s2_conv}, valid {_s2_ok}")
 
                 if not opt_starts:
                     print(f"All stage-2 solves failed for {label}; "
@@ -798,9 +868,10 @@ if __name__ == '__main__':
 
     # Resolve the same canonical csv/ directory main() writes to.
     _OAK_ROOT     = Path('/oak/stanford/groups/polinsky/blp_nevo')
-    _LOCAL_ROOT   = Path(__file__).parent / 'results'
-    _RESULTS_ROOT = _OAK_ROOT / 'results' if _OAK_ROOT.exists() else _LOCAL_ROOT
-    OPT_ALL_CSV   = _nevo_out_dir(_RESULTS_ROOT) / 'multistart_all.csv'
+    _LOCAL_ROOT   = Path(__file__).parent / RESULTS_DIRNAME
+    _RESULTS_ROOT = _OAK_ROOT / RESULTS_DIRNAME if _OAK_ROOT.exists() else _LOCAL_ROOT
+    # Progress = seeds attempted in stage 1 (raw CSV), matching main()'s counter.
+    OPT_ALL_CSV   = _nevo_out_dir(_RESULTS_ROOT) / 'multistart_raw_all.csv'
 
     def _parse_spec(label: str) -> tuple[list[str], list[str]]:
         """Inverse of f"x2={x2} | demos={demos}"."""
@@ -811,15 +882,15 @@ if __name__ == '__main__':
     if not OPT_ALL_CSV.exists():
         raise SystemExit(f"No results at {OPT_ALL_CSV}; run an initial grid first.")
 
-    converged = (pd.read_csv(OPT_ALL_CSV, usecols=['spec', 'seed'])
+    attempted = (pd.read_csv(OPT_ALL_CSV, usecols=['spec', 'seed'])
                    .groupby('spec')['seed'].nunique())
-    short = converged[converged < TARGET_SEEDS].sort_values()
+    short = attempted[attempted < TARGET_SEEDS].sort_values()
 
     if short.empty:
-        print(f"All specs already have >= {TARGET_SEEDS} converged seeds.")
+        print(f"All specs already have >= {TARGET_SEEDS} attempted seeds.")
     else:
         print(f"Topping up {len(short)} spec(s) below {TARGET_SEEDS} "
-              f"converged seeds:")
+              f"attempted seeds:")
         for label, n in short.items():
             print(f"  {n:>3}/{TARGET_SEEDS}  {label}")
         for label in short.index:

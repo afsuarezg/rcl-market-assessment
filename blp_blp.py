@@ -16,7 +16,15 @@ from itertools import combinations
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from solve_diagnostics import extract_solve_diagnostics
+from solve_diagnostics import (GRADIENT_TOL, extract_solve_diagnostics, second_order_fields,
+                               second_order_ok)
+
+# Conlon-Gortmaker (2020) best practices: SQUAREM share inversion at a 1e-12 tolerance, and a
+# separate results root so these runs never mix with the earlier (bundled-IV, 1e-14,
+# lowest-objective-best) results under results/.
+ITERATION_ATOL = 1e-12
+RESULTS_DIRNAME = 'results_best_practices'
+
 
 pyblp.options.digits = 2
 pyblp.options.verbose = False
@@ -34,11 +42,45 @@ class StartResult(NamedTuple):
 # 1. Data loading
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Excluded instruments (Conlon-Gortmaker 2020 best practice): Gandhi-Houde LOCAL + QUADRATIC
+# differentiation instruments replace the bundled BLP "sums of characteristics" instruments.
+# Demand: built from the X1 characteristics. Supply: built from the continuous/binary X3 cost
+# shifters (trend is market-level, so its differentiation instruments are degenerate and it is
+# left out), plus mpd -- in X1 but excluded from X3 -- as in the original paper's supply set.
+DEMAND_IV_FORMULA = '0 + hpwt + air + mpd + space'
+SUPPLY_IV_FORMULA = '0 + log(hpwt) + air + log(mpg) + log(space)'
+
+
+def build_differentiation_ivs(product_data: pd.DataFrame) -> pd.DataFrame:
+    """Return product_data with demand_/supply_instruments* rebuilt as local + quadratic
+    differentiation instruments (contiguously numbered, as pyblp requires)."""
+    out = product_data.drop(columns=[c for c in product_data.columns
+                                     if c.startswith('demand_instruments')
+                                     or c.startswith('supply_instruments')])
+
+    def _diff(formula: str) -> np.ndarray:
+        f = pyblp.Formulation(formula)
+        return np.column_stack([
+            pyblp.build_differentiation_instruments(f, out, version='local'),
+            pyblp.build_differentiation_instruments(f, out, version='quadratic'),
+        ])
+
+    demand_iv = _diff(DEMAND_IV_FORMULA)
+    supply_iv = np.column_stack([_diff(SUPPLY_IV_FORMULA), out['mpd'].to_numpy()])
+    out = out.copy()
+    for k in range(demand_iv.shape[1]):
+        out[f'demand_instruments{k}'] = demand_iv[:, k]
+    for k in range(supply_iv.shape[1]):
+        out[f'supply_instruments{k}'] = supply_iv[:, k]
+    return out
+
+
 def load_data() -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Load BLP (1995) product and agent data."""
+    """Load BLP (1995) product and agent data, with differentiation instruments
+    (local + quadratic) in place of the bundled BLP rival-sum instruments."""
     product_data = pd.read_csv(pyblp.data.BLP_PRODUCTS_LOCATION)
     agent_data   = pd.read_csv(pyblp.data.BLP_AGENTS_LOCATION)
-    return product_data, agent_data
+    return build_differentiation_ivs(product_data), agent_data
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -196,7 +238,8 @@ def solve_spec(
 ) -> pyblp.ProblemResults:
     """Solve a pyblp.Problem with BFGS and BLP-appropriate options."""
     optimization = pyblp.Optimization('bfgs', {'gtol': gtol})
-    kwargs: dict = dict(optimization=optimization, method=method)
+    iteration = pyblp.Iteration('squarem', {'atol': ITERATION_ATOL})
+    kwargs: dict = dict(optimization=optimization, iteration=iteration, method=method)
 
     if clustered:
         kwargs['W_type']  = 'clustered'
@@ -309,11 +352,13 @@ def run_multistart(
 def is_usable_start(sr: StartResult) -> tuple[bool, str]:
     """Pre-screen a first-stage start before applying optimal instruments.
 
-    Returns (ok, reason). A start is rejected if it failed to converge, has a
-    non-finite objective or parameters, or implies non-finite marginal costs.
-    The log-linear marginal-cost spec recovers costs as exp(fitted log-cost),
-    which overflows to inf for extreme supply-side estimates; those inf costs
-    later crash to_problem()'s collinearity check, so we screen them out here.
+    Returns (ok, reason). A start is rejected unless it is a VERIFIED local minimum
+    (converged, projected gradient <= GRADIENT_TOL, positive-definite reduced Hessian --
+    the Conlon-Gortmaker second-order check) with a finite objective and parameters:
+    optimal instruments evaluated at a saddle point are built at the wrong theta.
+    Also rejected: non-finite implied marginal costs. The log-linear marginal-cost spec
+    recovers costs as exp(fitted log-cost), which overflows to inf for extreme supply-side
+    estimates; those inf costs later crash to_problem()'s collinearity check.
     """
     res = sr.result
     if not res.converged:
@@ -324,6 +369,11 @@ def is_usable_start(sr: StartResult) -> tuple[bool, str]:
                       ('beta', res.beta), ('gamma', res.gamma)):
         if arr is not None and not np.all(np.isfinite(np.asarray(arr, dtype=float))):
             return False, f"non-finite {name}"
+    so = second_order_fields(res)
+    if not so["valid_second_order"]:
+        return False, (f"not a verified minimum (grad={so['projected_gradient_norm']}, "
+                       f"min_eig={so['hessian_min_eig']}; need grad <= {GRADIENT_TOL:g} "
+                       f"and a PD Hessian)")
     try:
         with np.errstate(over='ignore', invalid='ignore'):
             costs = res.compute_costs()
@@ -411,7 +461,9 @@ def compare_multistart_results(
                 'price_coef': (float(sr.result.pi[1, 0]) if sr.result.pi is not None
                                else float(sr.result.sigma[1, 1])),
                 'objective':  float(sr.result.objective),
-                'best':       (i == 0),
+                'best':       False,   # set below: lowest-objective VERIFIED minimum
+                'iteration_atol': ITERATION_ATOL,
+                **second_order_fields(sr.result),
             }
             sigma_labels = sr.result.sigma_labels
             pi_labels    = sr.result.pi_labels
@@ -428,7 +480,16 @@ def compare_multistart_results(
                     for c, clbl in enumerate(pi_labels):
                         row[f'est_pi[{rlbl},{clbl}]'] = float(sr.result.pi[r, c])
             rows.append(row)
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        # best = lowest-objective row that passes the second-order check, per spec (no
+        # fallback: a spec with no verified minimum has no best row).
+        for _spec, idx in df.groupby('spec').groups.items():
+            pool = df.loc[idx]
+            pool = pool[pool['valid_second_order'].astype(bool)]
+            if not pool.empty:
+                df.loc[pool['objective'].idxmin(), 'best'] = True
+    return df
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -652,8 +713,13 @@ def _dedupe_multistart(df: pd.DataFrame, *, by: Optional[list], reflag_best: boo
     else:
         df = df.drop_duplicates(subset=by, keep='first')
     if reflag_best and 'best' in df.columns and 'spec' in df.columns:
+        # Rebuild best from VERIFIED minima only (valid_second_order); none if a spec has none.
         df['best'] = False
-        df.loc[df.groupby('spec')['__obj'].idxmin(), 'best'] = True
+        if 'valid_second_order' in df.columns:
+            ok = df['valid_second_order'].astype(str).str.lower() == 'true'
+            pool = df[ok & df['__obj'].notna()]
+            if not pool.empty:
+                df.loc[pool.groupby('spec')['__obj'].idxmin(), 'best'] = True
     return df.drop(columns='__obj')
 
 
@@ -714,8 +780,8 @@ def main(
         demo_combos = _prompt_combos(_DEMO_OPTIONS, 'demo')
 
     _OAK_ROOT    = Path('/oak/stanford/groups/polinsky/blp_nevo')
-    _LOCAL_ROOT  = Path(__file__).parent / 'results'
-    _RESULTS_ROOT = _OAK_ROOT / 'results' if _OAK_ROOT.exists() else _LOCAL_ROOT
+    _LOCAL_ROOT  = Path(__file__).parent / RESULTS_DIRNAME
+    _RESULTS_ROOT = _OAK_ROOT / RESULTS_DIRNAME if _OAK_ROOT.exists() else _LOCAL_ROOT
     # Write where the accumulated data already lives so top-up runs append to it
     # (canonical csv/ subdir read by count_seeds_per_spec.py / analyze_results.py /
     # plot_results.py, with a fallback to the legacy flat dir).
@@ -741,11 +807,9 @@ def main(
                 out[spec_label] = set(grp['seed'].astype(int))
         return out
 
-    # Count against converged seeds (OPT_ALL_CSV / blp_multistart_all.csv): a
-    # start that solves in stage 1 but fails the optimal-instruments re-solve
-    # never reaches blp_multistart_all.csv, so counting raw stage-1 seeds would
-    # mark a spec "done" while it is still short of the target there.
-    converged_seeds_per_spec = _seeds_by_spec(OPT_ALL_CSV)
+    # Progress counts seeds ATTEMPTED in stage 1 (raw + failed), not seeds that reached the
+    # optimal-IV CSV: with the second-order prefilter few starts reach stage 2, and counting
+    # only those would re-run target_seeds starts on every resubmission.
     # Attempted seeds (RAW_ALL_CSV) and failed seeds (DIAG_CSV, for starts that
     # raised before reaching the raw CSV) are unioned in only to pick a
     # collision-free base_seed, never to count progress toward the target.
@@ -756,7 +820,8 @@ def main(
         for demos in demo_combos:
             label = f"x2={x2} | demos={demos}"
 
-            existing_seeds = converged_seeds_per_spec.get(label, set())
+            existing_seeds = (attempted_seeds_per_spec.get(label, set())
+                              | failed_seeds_per_spec.get(label, set()))
             n_existing     = len(existing_seeds)
             used_seeds     = (existing_seeds
                               | attempted_seeds_per_spec.get(label, set())
@@ -818,6 +883,17 @@ def main(
                                      seed=sr.seed, label=label, always=True)
 
                 _flush_diag(diag_rows, DIAG_CSV, label)
+
+                # Convergence counts for this spec (stage 1 = multistart, stage 2 = optimal IV).
+                _s1_conv = sum(1 for sr in starts if sr.result.converged)
+                _s1_ok = sum(1 for sr in starts if second_order_fields(sr.result)["valid_second_order"])
+                _s2_conv = sum(1 for sr in opt_starts if sr.result.converged)
+                _s2_ok = sum(1 for sr in opt_starts if second_order_fields(sr.result)["valid_second_order"])
+                print(f"\n[counts] {label}\n"
+                      f"  stage 1: {n_to_run} run(s): converged {_s1_conv}, not converged "
+                      f"{len(starts) - _s1_conv}, errored {len(stage1_failures)}, valid {_s1_ok}\n"
+                      f"  optimal IV: {len(opt_starts)} re-solve(s): converged {_s2_conv}, not "
+                      f"converged {len(opt_starts) - _s2_conv}, valid {_s2_ok}")
 
                 if not opt_starts:
                     print(f"  No usable starts for {label} after optimal instruments; "

@@ -35,12 +35,17 @@ import io
 import math
 from pathlib import Path
 
+from solve_diagnostics import GRADIENT_TOL, second_order_ok
+
+# Results root written by nevo_blp.py / blp_blp.py (best-practice runs).
+RESULTS_DIRNAME = 'results_best_practices'
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
 
 _OAK_ROOT = Path('/oak/stanford/groups/polinsky/blp_nevo')
-_LOCAL_ROOT = Path(__file__).parent / 'results'
+_LOCAL_ROOT = Path(__file__).parent / RESULTS_DIRNAME
 
 def _find(relative: str) -> Path:
     """Locate a CSV under <root>/<dataset>/csv/<file> or legacy <root>/<dataset>/<file>.
@@ -49,13 +54,13 @@ def _find(relative: str) -> Path:
     """
     dataset, _, filename = relative.partition('/')
     nested = f'{dataset}/csv/{filename}'
-    for root in (_LOCAL_ROOT, _OAK_ROOT / 'results'):
+    for root in (_LOCAL_ROOT, _OAK_ROOT / RESULTS_DIRNAME):
         for candidate in (root / nested, root / relative):
             if candidate.exists():
                 return candidate
     raise FileNotFoundError(
         f"Cannot find {relative!r} (tried 'csv/' subdir and flat layout) "
-        f"in {_LOCAL_ROOT} or {_OAK_ROOT / 'results'}"
+        f"in {_LOCAL_ROOT} or {_OAK_ROOT / RESULTS_DIRNAME}"
     )
 
 
@@ -135,15 +140,21 @@ def _run_and_save(out_dir: Path, filename: str, func, *args):
 def _valid(row: dict) -> bool:
     """Economically and numerically valid demand estimate.
 
-    Requires a negative price coefficient (economic sign) AND a non-negative
+    Requires a VERIFIED local minimum (converged, projected gradient <= GRADIENT_TOL,
+    positive-definite reduced Hessian), a negative price coefficient (economic sign) AND a non-negative
     GMM objective (the canonical g'Wg is PSD; negative values are numerical
     failures from a non-converged inner loop or ill-conditioned weighting
     matrix and would otherwise be picked as spurious 'best' starts).
     """
     try:
-        return float(row['price_coef']) < 0 and float(row['objective']) >= 0
+        if not (float(row['price_coef']) < 0 and float(row['objective']) >= 0):
+            return False
     except (ValueError, TypeError):
         return False
+    # Conlon-Gortmaker second-order check: converged, projected gradient ~ 0, PD Hessian.
+    # Rows written before these columns existed (results/) are invalid by construction.
+    return second_order_ok(row.get('converged'), row.get('projected_gradient_norm'),
+                           row.get('hessian_min_eig'), row.get('hessian_max_eig'))
 
 
 def _best_per_spec(rows: list[dict]) -> list[dict]:
@@ -1263,6 +1274,55 @@ def price_coef_across_sims(rows: list[dict], label: str = ''):
     print()
 
 
+def convergence_counts(stage1_rows: list[dict], opt_rows: list[dict], diag_rows: list[dict],
+                       label: str = '', out_csv: Path = None):
+    """00. Per spec (+ ALL): stage-1 and optimal-IV runs, converged, not converged, errored,
+    and valid (converged + gradient <= GRADIENT_TOL + PD Hessian)."""
+    print(f'00. Convergence counts -- {label}')
+    print(f'    valid = converged AND projected_gradient_norm <= {GRADIENT_TOL:g} AND PD Hessian\n')
+
+    def _true(v):
+        return str(v).strip().lower() == 'true'
+
+    errored: dict[tuple[str, str], int] = {}
+    for r in diag_rows:
+        if r.get('outcome') == 'error' and r.get('stage') in ('stage1_solve', 'stage2_opt_iv'):
+            key = (r.get('spec', ''), 'stage1' if r['stage'] == 'stage1_solve' else 'optimal_iv')
+            errored[key] = errored.get(key, 0) + 1
+
+    table = []
+    for stage, rows in (('stage1', stage1_rows), ('optimal_iv', opt_rows)):
+        specs = sorted({r['spec'] for r in rows} | {k[0] for k in errored if k[1] == stage})
+        for spec in specs + ['ALL']:
+            sub = [r for r in rows if spec == 'ALL' or r['spec'] == spec]
+            n_err = (sum(v for k, v in errored.items() if k[1] == stage) if spec == 'ALL'
+                     else errored.get((spec, stage), 0))
+            n_conv = sum(1 for r in sub if _true(r.get('converged')))
+            table.append({'stage': stage, 'spec': spec, 'n_runs': len(sub) + n_err,
+                          'n_converged': n_conv, 'n_not_converged': len(sub) - n_conv,
+                          'n_error': n_err,
+                          'n_valid': sum(1 for r in sub if second_order_ok(
+                              r.get('converged'), r.get('projected_gradient_norm'),
+                              r.get('hessian_min_eig'), r.get('hessian_max_eig')))})
+    hdr = f"  {'stage':<11} {'runs':>5} {'conv':>5} {'not':>5} {'err':>5} {'valid':>6}  spec"
+    print(hdr)
+    for t in table:
+        print(f"  {t['stage']:<11} {t['n_runs']:>5} {t['n_converged']:>5} {t['n_not_converged']:>5} "
+              f"{t['n_error']:>5} {t['n_valid']:>6}  {t['spec']}")
+    if out_csv is not None and table:
+        with open(out_csv, 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=list(table[0]))
+            w.writeheader()
+            w.writerows(table)
+
+
+def _load_optional(relative: str) -> list[dict]:
+    try:
+        return _load(_find(relative))
+    except FileNotFoundError:
+        return []
+
+
 def main():
     completed = []
 
@@ -1278,6 +1338,11 @@ def main():
         blp_rows, blp_elas_rows = _cap_seeds(blp_rows, blp_elas_rows)
         print(f'  capped to <= {MAX_SEEDS_PER_SPEC} seeds/spec: {len(blp_rows)} starts\n')
 
+        blp_analysis_dir.mkdir(parents=True, exist_ok=True)
+        _run_and_save(blp_analysis_dir, '00_convergence_counts.txt', convergence_counts,
+                      _load_optional('blp/blp_multistart_raw_all.csv'), blp_rows,
+                      _load_optional('blp/blp_solve_diagnostics.csv'), 'BLP',
+                      blp_analysis_dir / 'convergence_counts.csv')
         _run_and_save(blp_analysis_dir, '01_objective_ranking.txt',              objective_ranking,                    blp_rows, 'BLP')
         _run_and_save(blp_analysis_dir, '07_price_coef_sensitivity.txt',         price_coef_sensitivity,               blp_rows, 'BLP')
         _run_and_save(blp_analysis_dir, '02_multistart_stability.txt',           multistart_stability,                 blp_rows, 'BLP')
@@ -1312,6 +1377,11 @@ def main():
         nevo_rows, nevo_elas_rows = _cap_seeds(nevo_rows, nevo_elas_rows)
         print(f'  capped to <= {MAX_SEEDS_PER_SPEC} seeds/spec: {len(nevo_rows)} starts\n')
 
+        nevo_analysis_dir.mkdir(parents=True, exist_ok=True)
+        _run_and_save(nevo_analysis_dir, '00_convergence_counts.txt', convergence_counts,
+                      _load_optional('nevo/multistart_raw_all.csv'), nevo_rows,
+                      _load_optional('nevo/solve_diagnostics.csv'), 'NEVO',
+                      nevo_analysis_dir / 'convergence_counts.csv')
         _run_and_save(nevo_analysis_dir, '01_objective_ranking.txt',              objective_ranking,                    nevo_rows, 'NEVO')
         _run_and_save(nevo_analysis_dir, '37_demographic_expansion.txt',          nevo_demographic_expansion,           nevo_rows)
         _run_and_save(nevo_analysis_dir, '38_x2_comparison.txt',                  nevo_x2_comparison,                   nevo_rows)

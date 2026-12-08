@@ -1,7 +1,7 @@
 from pathlib import Path
 import pandas as pd
 
-RESULTS_DIR = Path(__file__).parent / "results"
+RESULTS_DIR = Path(__file__).parent / "results_best_practices"
 
 DATASETS = {
     "nevo": ("multistart_all.csv", "multistart_best.csv", "solve_diagnostics.csv"),

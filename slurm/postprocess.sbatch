@@ -8,30 +8,30 @@
 # What this does, in one paragraph:
 #   The estimation jobs (blp_blp.py / nevo_blp.py) leave behind the per-spec
 #   multistart CSVs under
-#       /oak/stanford/groups/polinsky/blp_nevo/results/blp/csv/
-#       /oak/stanford/groups/polinsky/blp_nevo/results/nevo/csv/
+#       /oak/stanford/groups/polinsky/blp_nevo/results_best_practices/blp/csv/
+#       /oak/stanford/groups/polinsky/blp_nevo/results_best_practices/nevo/csv/
 #   but they do NOT run the two post-estimation modules. This script runs them,
 #   in any order (they are independent), against that existing OAK tree:
 #       0) git pull --ff-only      -> sync code first (skip with GIT_PULL=0)
-#       1) analyze_results.py      -> results/<ds>/analysis/NN_*.txt
-#       2) plot_results.py         -> results/<ds>/graphs/NN_*.png
-#   Both modules read   results/<ds>/csv/{multistart_all,elasticities_detail}.csv
+#       1) analyze_results.py      -> results_best_practices/<ds>/analysis/NN_*.txt
+#       2) plot_results.py         -> results_best_practices/<ds>/graphs/NN_*.png
+#   Both modules read   results_best_practices/<ds>/csv/{multistart_all,elasticities_detail}.csv
 #   and write back IN PLACE next to where they found the inputs.
 #
 #   Only blp/ and nevo/ are touched. The blp_non_optimal/ and nevo_non_optimal/
-#   folders shown in the OAK results/ directory are NOT handled by these two
+#   folders shown in the OAK results_best_practices/ directory are NOT handled by these two
 #   scripts and are left untouched.
 #
 # THE ONE GOTCHA — where the outputs land:
 #   Neither script takes a --root/--output flag (no argparse). They locate the
 #   input CSVs by checking, in order:
-#       1. <repo>/results/<ds>/...            (_LOCAL_ROOT, i.e. PROJECT_DIR/results)
-#       2. /oak/stanford/groups/polinsky/blp_nevo/results/<ds>/...   (_OAK_ROOT)
+#       1. <repo>/results_best_practices/<ds>/...            (_LOCAL_ROOT, i.e. PROJECT_DIR/results_best_practices)
+#       2. /oak/stanford/groups/polinsky/blp_nevo/results_best_practices/<ds>/...   (_OAK_ROOT)
 #   and write analysis/ + graphs/ NEXT TO wherever the inputs were found. The
-#   normal case: the repo has no local results/ (fresh clone — results/ is
+#   normal case: the repo has no local results_best_practices/ (fresh clone — results_best_practices/ is
 #   gitignored), so the scripts fall through to the OAK path and write there.
-#   (If the repo happens to be checked out AT the OAK path, PROJECT_DIR/results
-#   already IS the OAK results dir — also fine.) A stale/partial local results/
+#   (If the repo happens to be checked out AT the OAK path, PROJECT_DIR/results_best_practices
+#   already IS the OAK results_best_practices dir — also fine.) A stale/partial local results_best_practices/
 #   would shadow the OAK data and send outputs to the wrong place. The
 #   PRECONDITION below resolves and prints the exact target dirs and ABORTS if
 #   they are not under OAK, so a misconfiguration is caught before any work runs.
@@ -42,10 +42,10 @@
 #                                     $HOME/rcl-market-assessment (see PROJECT_DIR
 #                                     resolution below); otherwise set PROJECT_DIR.
 #
-#   This operates IN PLACE on the existing OAK results/ tree. It runs
+#   This operates IN PLACE on the existing OAK results_best_practices/ tree. It runs
 #   `git pull --ff-only` first to sync the committed code (skippable with
 #   GIT_PULL=0). The pull is non-fatal: if PROJECT_DIR is not a git checkout it
-#   is skipped with a warning instead of killing the job. results/ is gitignored,
+#   is skipped with a warning instead of killing the job. results_best_practices/ is gitignored,
 #   so the pull never touches generated data.
 # =============================================================================
 
@@ -70,8 +70,8 @@ set -euo pipefail
 #      `git clone` in $HOME + submit-from-anywhere (incl. Job Composer) works
 #      with no edits.
 # The repo can live anywhere: the scripts find the input CSVs via their built-in
-# OAK fallback regardless of where the code lives, as long as no local results/
-# shadows it (a fresh clone has none — results/ is gitignored). The precondition
+# OAK fallback regardless of where the code lives, as long as no local results_best_practices/
+# shadows it (a fresh clone has none — results_best_practices/ is gitignored). The precondition
 # below confirms outputs will land on OAK before any work runs. Override with:
 #     sbatch --export=PROJECT_DIR=$HOME/rcl-market-assessment slurm/postprocess.sbatch
 if [ -n "${PROJECT_DIR:-}" ]; then
@@ -97,7 +97,7 @@ fi
 # Sync the committed code so post-processing runs against the current
 # analyze_results.py / plot_results.py, not whatever the OAK clone last had.
 # --ff-only never makes a merge commit and aborts cleanly if the working copy
-# has diverged. results/ is gitignored, so the pull never touches generated
+# has diverged. results_best_practices/ is gitignored, so the pull never touches generated
 # data. Made non-fatal (PROJECT_DIR may not be a git checkout) and skippable:
 #     sbatch --export=GIT_PULL=0 slurm/postprocess.sbatch
 if [ "${GIT_PULL:-1}" != "0" ] && [ -d .git ]; then
@@ -131,7 +131,7 @@ uv sync --quiet      # refresh .venv/ to match uv.lock; no-op if up to date
 # and (b) write their outputs under OAK, BEFORE running anything. This is the
 # real safety net for this job: it resolves _find()/_analysis_dir()/_graphs_dir()
 # exactly as the scripts do, prints the target dirs, and fails loudly if a local
-# results/ would shadow the OAK data (sending outputs to the wrong place) or if
+# results_best_practices/ would shadow the OAK data (sending outputs to the wrong place) or if
 # no inputs exist at all. A dataset whose inputs are missing is just skipped.
 # -----------------------------------------------------------------------------
 echo "[$(date -Iseconds)] checking inputs + resolving output locations ..."
@@ -165,41 +165,41 @@ for name, mall, elas in DATASETS:
         off_oak.append(name)
 
 if not found:
-    print(f"ERROR: no dataset inputs found under PROJECT_DIR/results or "
-          f"{OAK / 'results'}.", file=sys.stderr)
+    print(f"ERROR: no dataset inputs found under PROJECT_DIR/results_best_practices or "
+          f"{OAK / 'results_best_practices'}.", file=sys.stderr)
     print("       Run blp_blp.py / nevo_blp.py first to generate the CSVs.",
           file=sys.stderr)
     sys.exit(1)
 if off_oak:
     print(f"ERROR: outputs for {off_oak} would NOT land under {OAK}.",
           file=sys.stderr)
-    print("       A local PROJECT_DIR/results is shadowing the OAK data.",
+    print("       A local PROJECT_DIR/results_best_practices is shadowing the OAK data.",
           file=sys.stderr)
-    print("       Use a checkout whose results/ IS the OAK dir, or one with no",
+    print("       Use a checkout whose results_best_practices/ IS the OAK dir, or one with no",
           file=sys.stderr)
-    print("       local results/ so the scripts fall through to OAK.",
+    print("       local results_best_practices/ so the scripts fall through to OAK.",
           file=sys.stderr)
     sys.exit(1)
 print(f"precondition OK: will post-process {found}")
 PY
 
 # -----------------------------------------------------------------------------
-# STEP 1 / 2 — Text analysis reports -> results/<ds>/analysis/NN_*.txt
+# STEP 1 / 2 — Text analysis reports -> results_best_practices/<ds>/analysis/NN_*.txt
 # -----------------------------------------------------------------------------
 echo "[$(date -Iseconds)] STEP 1/2 analyze_results.py"
 uv run python analyze_results.py
 
 # -----------------------------------------------------------------------------
-# STEP 2 / 2 — Figures -> results/<ds>/graphs/NN_*.png
+# STEP 2 / 2 — Figures -> results_best_practices/<ds>/graphs/NN_*.png
 # -----------------------------------------------------------------------------
 echo "[$(date -Iseconds)] STEP 2/2 plot_results.py"
 uv run python plot_results.py
 
-OAK_RESULTS="/oak/stanford/groups/polinsky/blp_nevo/results"
+OAK_RESULTS="/oak/stanford/groups/polinsky/blp_nevo/results_best_practices"
 echo "[$(date -Iseconds)] done."
 echo "analysis: $OAK_RESULTS/{blp,nevo}/analysis/"
 echo "graphs:   $OAK_RESULTS/{blp,nevo}/graphs/"
 echo "pull both to your laptop with:"
 echo "  rsync -avz asuarezg@login.sherlock.stanford.edu:'$OAK_RESULTS/' \\"
-echo "             './results/' --include='*/' --include='analysis/***' \\"
+echo "             './results_best_practices/' --include='*/' --include='analysis/***' \\"
 echo "             --include='graphs/***' --exclude='*'"

@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 import pandas as pd
 
-RESULTS_DIR = Path(__file__).parent / "results"
+RESULTS_DIR = Path(__file__).parent / "results_best_practices"
 
 # (all-file, best-file) per dataset, relative to results/<dataset>/csv/
 DATASETS = {

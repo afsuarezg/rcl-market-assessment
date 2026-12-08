@@ -26,8 +26,8 @@ The key dependency is `pyblp==1.1.2`. All input data is bundled inside the `pybl
 ## Running the Scripts
 
 ```bash
-python nevo_blp.py    # Nevo (2000a) cereal estimation → results/nevo/*.csv
-python blp_blp.py     # BLP (1995) automobile estimation → results/blp/*.csv
+python nevo_blp.py    # Nevo (2000a) cereal estimation → results_best_practices/nevo/csv/*.csv
+python blp_blp.py     # BLP (1995) automobile estimation → results_best_practices/blp/csv/*.csv
 ```
 
 Each script runs multi-start BLP estimation across combinations of X2 characteristics and demographic variables, then exports three CSVs per dataset:
@@ -46,9 +46,9 @@ Both `nevo_blp.py` and `blp_blp.py` share the same structure:
 | `load_data()` | Loads product and agent data from pyblp built-in datasets |
 | `build_problem()` | Constructs `pyblp.Problem` with configurable X2 chars and optional supply side |
 | `build_initial_params()` | Generates Sigma (Cholesky root) and Pi (demographic interactions) starting values |
-| `solve_spec()` | Solves one specification via BFGS (`gtol=1e-5`, `method='1s'`) with clustered SEs |
+| `solve_spec()` | Solves one specification via BFGS (`gtol=1e-5`, `method='1s'`), SQUAREM share inversion at `atol=1e-12`, clustered SEs (BLP) |
 | `run_specification()` | End-to-end runner for one spec |
-| `run_multistart()` | Runs multiple random starts and selects the best (lowest GMM objective) |
+| `run_multistart()` | Runs multiple random starts; best = lowest GMM objective among VERIFIED minima (converged, projected gradient <= 1e-5, positive-definite Hessian) |
 | `compare_results()` / `compare_multistart_results()` | Aggregate results into DataFrames |
 | `summarise_post_estimation()` | Computes elasticities, markups, HHI, and merger effects |
 
@@ -63,7 +63,9 @@ Both `nevo_blp.py` and `blp_blp.py` share the same structure:
 
 ## Key Technical Notes
 
-- The `results/` directory is git-ignored (`.csv` files excluded). Results must be regenerated locally.
+- Results go to `results_best_practices/` (git-ignored; `results/` holds the earlier runs). Results must be regenerated locally.
+- Best practices (Conlon & Gortmaker 2020): SQUAREM at 1e-12; optimal instruments only from verified minima (`is_usable_start`); `analyze_results._valid` / `plot_results._valid` require the second-order check (`solve_diagnostics.second_order_ok`).
+- Instruments: BLP uses Gandhi-Houde local + quadratic differentiation instruments (`build_differentiation_ivs`); Nevo keeps its original price instruments (same 24 products in every market + product FE would absorb differentiation instruments).
 - `N_STARTS` in each script controls the number of random restarts per specification (currently 1 for BLP, 2 for Nevo).
 - Integration uses product rule (Gauss-Hermite) when agent data with demographics is available, Monte Carlo otherwise.
 - Instrument order-condition guards prevent solving under-identified specifications.

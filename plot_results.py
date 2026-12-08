@@ -14,6 +14,10 @@ import math
 import textwrap
 from pathlib import Path
 
+from solve_diagnostics import second_order_ok
+
+RESULTS_DIRNAME = 'results_best_practices'
+
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -37,7 +41,7 @@ COL_BASIN_B = PALETTE[3]   # purple
 # ---------------------------------------------------------------------------
 
 _OAK_ROOT   = Path('/oak/stanford/groups/polinsky/blp_nevo')
-_LOCAL_ROOT = Path(__file__).parent / 'results'
+_LOCAL_ROOT = Path(__file__).parent / RESULTS_DIRNAME
 
 
 def _find(relative: str) -> Path:
@@ -47,13 +51,13 @@ def _find(relative: str) -> Path:
     """
     dataset, _, filename = relative.partition('/')
     nested = f'{dataset}/csv/{filename}'
-    for root in (_LOCAL_ROOT, _OAK_ROOT / 'results'):
+    for root in (_LOCAL_ROOT, _OAK_ROOT / RESULTS_DIRNAME):
         for candidate in (root / nested, root / relative):
             if candidate.exists():
                 return candidate
     raise FileNotFoundError(
         f"Cannot find {relative!r} (tried 'csv/' subdir and flat layout) "
-        f"in {_LOCAL_ROOT} or {_OAK_ROOT / 'results'}"
+        f"in {_LOCAL_ROOT} or {_OAK_ROOT / RESULTS_DIRNAME}"
     )
 
 
@@ -83,15 +87,21 @@ def _load(path: Path) -> list[dict]:
 
 
 def _valid(row: dict) -> bool:
-    """Mirror of analyze_results._valid: require price_coef < 0 AND objective >= 0.
+    """Mirror of analyze_results._valid: a verified minimum (converged, gradient ~ 0, PD
+    Hessian) with price_coef < 0 AND objective >= 0.
 
     Negative GMM objectives are numerical failures (g'Wg is PSD); excluding
     them prevents `_best_per_spec` from picking a spurious 'best' start.
     """
     try:
-        return float(row['price_coef']) < 0 and float(row['objective']) >= 0
+        if not (float(row['price_coef']) < 0 and float(row['objective']) >= 0):
+            return False
     except (ValueError, TypeError):
         return False
+    # Conlon-Gortmaker second-order check: converged, projected gradient ~ 0, PD Hessian.
+    # Rows written before these columns existed (results/) are invalid by construction.
+    return second_order_ok(row.get('converged'), row.get('projected_gradient_norm'),
+                           row.get('hessian_min_eig'), row.get('hessian_max_eig'))
 
 
 MAX_SEEDS_PER_SPEC = 40
